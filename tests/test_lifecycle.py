@@ -83,6 +83,29 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(store.operations[-1]["actual_model"], "gemini-3.5-flash-lite")
 
+    async def test_records_gemini_model_version_without_probe(self) -> None:
+        plugin, store = _plugin_with_active_run("run-gemini-model-version")
+        plugin.config = {"capture_reasoning": True, "capture_raw_response": True}
+        plugin._initial_model_by_run["run-gemini-model-version"] = "gemini-3.8-flash"
+        event = _FakeEvent("run-gemini-model-version")
+        response = LLMResponse(
+            role="assistant",
+            completion_text="fallback response",
+            raw_completion={"model_version": "gemini-3.5-flash-lite"},
+        )
+
+        await plugin.capture_llm_response(event, response)
+
+        fallback = [
+            operation
+            for operation in store.operations
+            if operation.get("event_type") == "provider.fallback"
+        ]
+        self.assertEqual(len(fallback), 1)
+        self.assertEqual(
+            fallback[0]["payload"]["to_model"], "gemini-3.5-flash-lite"
+        )
+
     async def test_error_trace_detail_uses_success_envelope(self) -> None:
         plugin = LLMTracePlugin.__new__(LLMTracePlugin)
         run = {

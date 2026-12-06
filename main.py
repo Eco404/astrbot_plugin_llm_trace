@@ -332,11 +332,15 @@ class LLMTracePlugin(Star):
             return str(direct)
         raw = getattr(resp, "raw_completion", None)
         if isinstance(raw, dict):
-            model = raw.get("model")
+            for key in ("model", "model_version"):
+                model = raw.get(key)
+                if model:
+                    return str(model)
+        for key in ("model", "model_version"):
+            model = getattr(raw, key, None)
             if model:
                 return str(model)
-        model = getattr(raw, "model", None)
-        return str(model) if model else ""
+        return ""
 
     def _provider_probe_active(self) -> bool:
         return self.enabled and self.provider_probe_enabled and not self._terminating
