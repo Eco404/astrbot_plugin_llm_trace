@@ -425,6 +425,7 @@ function renderCharacterStats() {
     (event) => event.event_type === "llm.response" || event.event_type === "provider.response",
   );
   const requestStats = requestEvent?.payload?.request?.stats || {};
+  const media = requestStats.media || {};
   const responseStats = responseEvent?.payload?.stats || {};
   const toolResultChars = (selectedRun?.events || [])
     .filter((event) => event.event_type === "tool.end")
@@ -434,11 +435,12 @@ function renderCharacterStats() {
     ["本轮提示", requestStats.prompt_chars],
     ["系统提示", requestStats.system_prompt_chars],
     ["历史上下文", requestStats.context_chars],
+    ["媒体", media.total_bytes || 0, `图片: ${(media.image_bytes || 0).toLocaleString()} 字节\n音频: ${(media.audio_bytes || 0).toLocaleString()} 字节\n视频: ${(media.video_bytes || 0).toLocaleString()} 字节`],
     ["最终输出", responseStats.output_chars],
     ["推理 / 工具结果", (responseStats.reasoning_chars || 0) + toolResultChars],
   ];
 
-  for (const [label, value] of stats) {
+  for (const [label, value, detail] of stats) {
     const cell = document.createElement("div");
     cell.className = "char-stat";
     const name = document.createElement("span");
@@ -446,6 +448,10 @@ function renderCharacterStats() {
     const number = document.createElement("strong");
     number.textContent = Number.isFinite(value) ? value.toLocaleString() : "-";
     number.title = number.textContent;
+    if (detail) {
+      number.title = detail;
+      cell.title = detail;
+    }
     cell.append(name, number);
     elements.charStats.append(cell);
   }

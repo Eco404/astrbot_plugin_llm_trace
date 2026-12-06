@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -51,6 +52,28 @@ def _plugin_with_active_run(run_id: str) -> tuple[LLMTracePlugin, _FakeStore]:
 
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_request_snapshot_includes_media_bytes(self) -> None:
+        plugin = LLMTracePlugin.__new__(LLMTracePlugin)
+        plugin.serializer = TraceSerializer()
+        with tempfile.NamedTemporaryFile(suffix=".png") as image:
+            image.write(b"image-data")
+            image.flush()
+            req = SimpleNamespace(
+                prompt="",
+                system_prompt="",
+                contexts=[],
+                extra_user_content_parts=[],
+                image_urls=[image.name],
+                audio_urls=[],
+                func_tool=None,
+                tool_calls_result=None,
+                session_id="",
+                model="model",
+                conversation=None,
+            )
+            snapshot = plugin._request_snapshot(req)
+        self.assertEqual(snapshot["stats"]["media_bytes"], 10)
+        self.assertEqual(snapshot["media"]["image_bytes"], 10)
     async def test_records_actual_response_model_without_probe(self) -> None:
         plugin, store = _plugin_with_active_run("run-model")
         plugin.config = {"capture_reasoning": True, "capture_raw_response": True}
