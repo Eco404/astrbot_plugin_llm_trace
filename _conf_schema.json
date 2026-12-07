@@ -7,7 +7,7 @@
   },
   "experimental_provider_probe": {
     "description": "启用实验性 Provider 深度探针",
-    "hint": "额外为主 Trace 之外的 Provider 调用创建独立记录，包括其他插件的内部调用。主会话的 Provider 请求在开启采集时自动归入对应时间线。",
+    "hint": "按一次原生 Agent 运行或消息处理函数执行聚合 Provider 调用。主 Trace 下的工具调用归入对应时间线，缺少调用链信息的请求单独记录。",
     "type": "bool",
     "default": false
   },

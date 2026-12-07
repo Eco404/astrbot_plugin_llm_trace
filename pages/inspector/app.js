@@ -288,17 +288,18 @@ function renderRuns() {
 
 function eventSummary(event) {
   const payload = event.payload || {};
+  const call = payload.call_id ? [`#${payload.call_id}`, payload.scope].filter(Boolean).join(" · ") : "";
   if (event.event_type === "tool.start" || event.event_type === "tool.end") {
     return payload.name || "tool";
   }
   if (event.event_type === "llm.request" || event.event_type === "provider.request") {
     const chars = payload.request?.stats?.input_chars;
     const model = payload.provider?.model || "request snapshot";
-    return `${model}${Number.isFinite(chars) ? ` · ${chars.toLocaleString()} 字符` : ""}`;
+    return [call, model, Number.isFinite(chars) && `${chars.toLocaleString()} 字符`].filter(Boolean).join(" · ");
   }
   if (event.event_type === "llm.response" || event.event_type === "provider.response") {
     const chars = payload.stats?.output_chars;
-    return `${payload.role || "response"}${Number.isFinite(chars) ? ` · ${chars.toLocaleString()} 字符` : ""}`;
+    return [call, payload.role || "response", Number.isFinite(chars) && `${chars.toLocaleString()} 字符`].filter(Boolean).join(" · ");
   }
   if (event.event_type === "provider.fallback") {
     const from = payload.from_model || payload.from_provider || "previous provider";
@@ -308,7 +309,7 @@ function eventSummary(event) {
   const messageCount = Number.isFinite(payload.message_count)
     ? payload.message_count
     : Array.isArray(payload.messages) ? payload.messages.length : null;
-  return messageCount === null ? "" : `${messageCount} 条消息`;
+  return messageCount === null ? call : `${messageCount} 条消息`;
 }
 
 function renderExportSelectionControls() {
@@ -421,9 +422,11 @@ function renderCharacterStats() {
   const requestEvent = selectedRun?.events?.find(
     (event) => event.event_type === "llm.request" || event.event_type === "provider.request",
   );
-  const responseEvent = selectedRun?.events?.find(
-    (event) => event.event_type === "llm.response" || event.event_type === "provider.response",
-  );
+  const events = selectedRun?.events || [];
+  const responseEvent = requestEvent?.event_type === "llm.request"
+    ? events.findLast((event) => event.event_type === "llm.response")
+    : events.findLast((event) => event.event_type === "provider.response" && event.payload?.runner_call)
+      || events.findLast((event) => event.event_type === "provider.response");
   const requestStats = requestEvent?.payload?.request?.stats || {};
   const media = requestStats.media || {};
   const responseStats = responseEvent?.payload?.stats || {};

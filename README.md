@@ -53,6 +53,6 @@ data/plugin_data/astrbot_plugin_llm_trace/traces.db
 
 开启采集后，在主 Trace 中展开 `llm.request` 可查看组装时的输入。每次关联到该 Trace 的 Provider 调用会追加一个 `provider.request` 子条目，其中的 `request.contexts` 是进入 `text_chat` 或 `text_chat_stream` 时的上下文，沿用正文采集和长度设置。工具续轮和模型回退分别保留各次调用的快照。主 Trace 顶部的输入字符统计取自 `llm.request`。
 
-`experimental_provider_probe` 默认关闭。开启后，未关联到主 Trace 的调用（如其他插件直接调用 Provider）会以 `provider_probe` 平台单独展示。
+`experimental_provider_probe` 默认关闭。开启后，一次原生 Agent 运行中的 Provider 请求、响应、异常和回退会聚合在同一条时间线，整组状态在运行结束后结算。已有主 Trace 时，工具内部的模型调用也归入主 Trace。消息处理函数中的多次调用按该次函数执行聚合，请求与响应使用相同的调用编号，并标注来源。没有可关联执行入口的调用各自生成一条探针记录。
 
 这是非侵入宿主源码条件下的调试能力，不保证完整覆盖：Provider 热重载的短暂窗口、其他插件直接使用厂商 SDK/HTTP 请求、已缓存的 Provider 方法，以及 Provider 内部的重试和 Key 切换都可能无法细分或遗漏。开启前请确认全局采集和内容策略符合预期。

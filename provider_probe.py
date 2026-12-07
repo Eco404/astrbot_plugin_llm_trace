@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Any
 
+from .probe_chain import ProbeCall
 
-ProbeStart = Callable[[Any, str, tuple[Any, ...], dict[str, Any]], str | None]
-ProbeResponse = Callable[[str, Any], None]
-ProbeFailure = Callable[[str, BaseException], None]
-ProbeCancelled = Callable[[str, BaseException | None], None]
+ProbeStart = Callable[[Any, str, tuple[Any, ...], dict[str, Any]], ProbeCall | None]
+ProbeResponse = Callable[[ProbeCall, Any], None]
+ProbeFailure = Callable[[ProbeCall, BaseException], None]
+ProbeCancelled = Callable[[ProbeCall, BaseException | None], None]
 
 
 @dataclass
@@ -126,7 +127,10 @@ class ProviderProbe:
                     outcome_recorded = True
                     raise
                 except GeneratorExit as exc:
-                    self._safe_cancelled(run_id, exc)
+                    if final_response is not None and not final_response.is_chunk:
+                        self._safe_response(run_id, final_response)
+                    else:
+                        self._safe_cancelled(run_id, exc)
                     outcome_recorded = True
                     raise
                 except BaseException as exc:
@@ -192,20 +196,20 @@ class ProviderProbe:
         call_kind: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> str | None:
+    ) -> ProbeCall | None:
         try:
             return self._on_start(provider, call_kind, args, kwargs)
         except Exception as exc:
             self._logger.warning("LLM Trace provider probe start failed: %s", exc)
             return None
 
-    def _safe_response(self, run_id: str, response: Any) -> None:
+    def _safe_response(self, run_id: ProbeCall, response: Any) -> None:
         try:
             self._on_response(run_id, response)
         except Exception as exc:
             self._logger.warning("LLM Trace provider probe response failed: %s", exc)
 
-    def _safe_failure(self, run_id: str, error: BaseException) -> None:
+    def _safe_failure(self, run_id: ProbeCall, error: BaseException) -> None:
         try:
             self._on_failure(run_id, error)
         except Exception as exc:
@@ -213,7 +217,7 @@ class ProviderProbe:
                 "LLM Trace provider probe error handling failed: %s", exc
             )
 
-    def _safe_cancelled(self, run_id: str, error: BaseException | None) -> None:
+    def _safe_cancelled(self, run_id: ProbeCall, error: BaseException | None) -> None:
         try:
             self._on_cancelled(run_id, error)
         except Exception as exc:

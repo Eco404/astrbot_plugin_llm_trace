@@ -11,6 +11,7 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 
 from astrbot_plugin_llm_trace.main import LLMTracePlugin, PARENT_RUN_ID
 from astrbot_plugin_llm_trace.provider_probe import ProviderProbe
+from astrbot_plugin_llm_trace.probe_chain import ProbeChains
 from astrbot_plugin_llm_trace.serializer import TraceSerializer
 
 
@@ -66,6 +67,8 @@ def _probe_plugin(
     plugin.store = store
     plugin._sequence_by_run = {}
     plugin._fallback_state_by_run = {}
+    plugin._actual_model_by_run = {}
+    plugin._chains = ProbeChains(plugin._finish_probe_group, plugin._runner_main_id)
     plugin._subscribers = set()
     plugin._terminating = False
     plugin._provider_probe_task = None
@@ -81,6 +84,161 @@ def _probe_plugin(
 
 
 class ProviderProbeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_native_runner_groups_failed_attempt_and_fallback(self) -> None:
+        from astrbot.core.agent.run_context import ContextWrapper
+        from astrbot.core.agent.runners.tool_loop_agent_runner import (
+            ToolLoopAgentRunner,
+        )
+
+        primary, backup = _FakeProvider(), _FakeProvider()
+        primary.error = RuntimeError("offline")
+        backup.provider_config["id"] = "backup"
+        backup.get_model = lambda: "backup-model"
+        plugin, store = _probe_plugin([primary, backup], probe_enabled=True)
+        original = ToolLoopAgentRunner.step_until_done
+        plugin._chains.sync(True)
+        self.addCleanup(plugin._chains.sync, False)
+        plugin._sync_provider_probe()
+        runner = ToolLoopAgentRunner()
+        await runner.reset(
+            primary,
+            ProviderRequest(prompt="hello"),
+            ContextWrapper(context=None),
+            None,
+            AsyncMock(),
+            streaming=False,
+            fallback_providers=[backup],
+        )
+        async for _ in runner.step_until_done(2):
+            self.assertIsNone(plugin._chains.current.get())
+        self.assertEqual(len({op["run_id"] for op in store.operations}), 1)
+        events = [op["event_type"] for op in store.operations if op["kind"] == "event"]
+        self.assertEqual(
+            events,
+            [
+                "provider.request",
+                "provider.error",
+                "provider.fallback",
+                "provider.request",
+                "provider.response",
+                "probe.done",
+            ],
+        )
+        self.assertEqual(store.operations[-1]["status"], "completed")
+        self.assertEqual(store.operations[-1]["actual_model"], "backup-model")
+        plugin._chains.sync(False)
+        self.assertIs(ToolLoopAgentRunner.step_until_done, original)
+
+    async def test_handler_concurrency_pairs_calls_and_isolates_turns(self) -> None:
+        from astrbot.core.pipeline.process_stage.method import star_request
+
+        provider = _FakeProvider()
+        provider.stream_completes = True
+        plugin, store = _probe_plugin([provider], probe_enabled=True)
+        plugin._chains.sync(True)
+        self.addCleanup(plugin._chains.sync, False)
+        plugin._sync_provider_probe()
+
+        async def handler(event):
+            stream = provider.text_chat_stream(prompt=event)
+            await anext(stream)
+            await asyncio.create_task(provider.text_chat(prompt=event))
+            await anext(stream)
+            await stream.aclose()
+            yield
+
+        async def dispatch(event):
+            async for _ in star_request.call_handler(event, handler):
+                self.assertIsNone(plugin._chains.current.get())
+
+        await asyncio.gather(dispatch("first"), dispatch("second"))
+        runs = {op["run_id"] for op in store.operations}
+        self.assertEqual(len(runs), 2)
+        for run in runs:
+            ops = [op for op in store.operations if op["run_id"] == run]
+            events = [
+                op["payload"]
+                for op in ops
+                if op.get("event_type", "").startswith("provider.")
+            ]
+            self.assertEqual([p["call_id"] for p in events], [1, 2, 2, 1])
+            self.assertEqual(
+                events[0]["request"]["prompt"], events[1]["request"]["prompt"]
+            )
+            self.assertTrue(all("handler" in p["scope"] for p in events))
+            self.assertEqual(ops[-1]["status"], "completed")
+
+    async def test_tool_uses_main_run_without_finishing_or_switching_it(self) -> None:
+        provider = _FakeProvider()
+        plugin, store = _probe_plugin([provider], probe_enabled=True)
+        plugin._sync_provider_probe()
+        req = ProviderRequest()
+
+        class Executor:
+            @classmethod
+            async def execute(cls, tool):
+                yield await provider.text_chat(
+                    prompt="inside tool", model="internal-model"
+                )
+
+        class Runner:
+            async def run(self):
+                async for item in Executor.execute(SimpleNamespace(name="search")):
+                    yield item
+
+        runner = Runner()
+        runner.req = req
+        plugin._fallback_state_by_run["main"] = {"request": req, "abort_signal": None}
+        plugin._sequence_by_run["main"] = 0
+        plugin._chains.bind(Runner, "run", "runner")
+        plugin._chains.bind(Executor, "execute", "tool")
+        token = PARENT_RUN_ID.set("main")
+        try:
+            async for _ in runner.run():
+                pass
+        finally:
+            PARENT_RUN_ID.reset(token)
+            plugin._chains.sync(False)
+        self.assertEqual([op["run_id"] for op in store.operations], ["main", "main"])
+        self.assertEqual(
+            [op["event_type"] for op in store.operations],
+            ["provider.request", "provider.response"],
+        )
+        self.assertEqual(
+            store.operations[0]["payload"]["scope"], "Runner / 工具 search"
+        )
+        self.assertEqual(plugin._actual_model_by_run, {})
+
+    async def test_cancelled_handler_closes_group_and_restores_context(self) -> None:
+        from astrbot.core.pipeline.process_stage.method import star_request
+
+        provider = _FakeProvider()
+        plugin, store = _probe_plugin([provider], probe_enabled=True)
+        plugin._chains.sync(True)
+        self.addCleanup(plugin._chains.sync, False)
+        plugin._sync_provider_probe()
+        ready = asyncio.Event()
+
+        async def handler(event):
+            async for _ in provider.text_chat_stream():
+                ready.set()
+
+        async def dispatch():
+            async for _ in star_request.call_handler(None, handler):
+                pass
+
+        task = asyncio.create_task(dispatch())
+        await ready.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(
+            [op.get("event_type") for op in store.operations if op["kind"] == "event"],
+            ["provider.request", "provider.cancelled", "probe.done"],
+        )
+        self.assertEqual(store.operations[-1]["status"], "error")
+        self.assertEqual(plugin._sequence_by_run, {})
+
     async def test_main_requests_grouped_without_standalone_probe(self) -> None:
         primary = _FakeProvider()
         primary.error = RuntimeError("primary unavailable")

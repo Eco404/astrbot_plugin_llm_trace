@@ -24,6 +24,10 @@ source = source.slice(0, source.indexOf('elements.captureToggle.addEventListener
 vm.runInContext(source, context);
 context.assert = assert;
 vm.runInContext(`(async () => {
+  const toolCall = {call_id: 4, scope: 'Runner / 工具 search'};
+  for (const type of ['provider.request', 'provider.response', 'provider.error', 'provider.cancelled']) {
+    assert.ok(eventSummary({event_type: type, payload: toolCall}).startsWith('#4 · Runner / 工具 search'));
+  }
   const summary = {run_id: 'a', model: 'primary', actual_model: 'backup',
     status: 'completed', started_at: 1, finished_at: 2, event_count: 1};
   const event = {sequence: 1, timestamp: 1, event_type: 'llm.request',

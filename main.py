@@ -22,6 +22,7 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 from .serializer import TraceSerializer
 from .storage import TraceStore
 from .provider_probe import ProviderProbe
+from .probe_chain import ProbeCall, ProbeChains, ProbeGroup
 
 PLUGIN_NAME = "astrbot_plugin_llm_trace"
 PLUGIN_VERSION = "0.2.0"
@@ -80,6 +81,7 @@ class LLMTracePlugin(Star):
         self._actual_model_by_run: dict[str, str] = {}
         self._subscribers: set[asyncio.Queue[str]] = set()
         self._terminating = False
+        self._chains = ProbeChains(self._finish_probe_group, self._runner_main_id)
         self._provider_probe = ProviderProbe(
             self.context.get_all_providers,
             self._start_provider_probe,
@@ -391,6 +393,17 @@ class LLMTracePlugin(Star):
     def _observe_provider_calls(self) -> bool:
         return self.enabled and not self._terminating
 
+    def _runner_main_id(self, runner) -> str | None:
+        run_id = PARENT_RUN_ID.get()
+        event = getattr(getattr(runner, "run_context", None), "context", None)
+        event = getattr(event, "event", None)
+        if event is not None:
+            run_id = self._run_id(event) or run_id
+        state = self._fallback_state_by_run.get(run_id)
+        if state and state["request"] is runner.req:
+            return run_id
+        return None
+
     def _provider_probe_values(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> dict[str, Any]:
@@ -432,21 +445,33 @@ class LLMTracePlugin(Star):
         call_kind: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-    ) -> str | None:
+    ) -> ProbeCall | None:
         if not self._observe_provider_calls():
             return None
 
         values = self._provider_probe_values(args, kwargs)
         parent_run_id = PARENT_RUN_ID.get()
+        scope = self._chains.current.get()
+        if scope and scope.group.active and not scope.group.owns_run:
+            parent_run_id = scope.group.run_id
         state = self._fallback_state_by_run.get(parent_run_id)
         abort_signal = values.get("abort_signal")
         # The native runner forwards the request's parts list by identity, even
         # when empty. An internal tool call can inherit the same ContextVar.
         linked = False
-        if state is not None and isinstance(abort_signal, asyncio.Event):
+        if (
+            state is not None
+            and isinstance(abort_signal, asyncio.Event)
+            and (
+                scope is None or (scope.runner and scope.runner.req is state["request"])
+            )
+        ):
             if state["abort_signal"] is None:
                 parts = values.get("extra_user_content_parts")
-                if parts is not None and parts is state["request"].extra_user_content_parts:
+                if (
+                    parts is not None
+                    and parts is state["request"].extra_user_content_parts
+                ):
                     state["abort_signal"] = abort_signal
             linked = state["abort_signal"] is abort_signal
         if not linked and not self.provider_probe_enabled:
@@ -468,7 +493,8 @@ class LLMTracePlugin(Star):
         extra_kwargs = {}
         for key, value in values.items():
             if key in PROVIDER_CALL_PARAMETERS and key not in (
-                "tool_choice", "request_max_retries"
+                "tool_choice",
+                "request_max_retries",
             ):
                 continue
             if isinstance(value, asyncio.Event):
@@ -490,7 +516,8 @@ class LLMTracePlugin(Star):
             payload["attempt"] = state["attempt"]
             previous = state["last_provider"]
             if previous and (previous["provider_id"], previous["model"]) != (
-                metadata["provider_id"], metadata["model"]
+                metadata["provider_id"],
+                metadata["model"],
             ):
                 state["observed_switch"] = True
                 self._record(
@@ -507,9 +534,50 @@ class LLMTracePlugin(Star):
                 )
             state["last_provider"] = metadata
             self._record(parent_run_id, "provider.request", payload)
-            # Only independent calls own a run for the response callbacks to finish.
+            if scope and scope.runner and scope.runner.req is state["request"]:
+                if scope.group.run_id is None:
+                    scope.group.run_id, scope.group.owns_run = parent_run_id, False
             return None
 
+        if scope and (
+            not scope.group.active
+            or (scope.group.run_id and scope.group.run_id not in self._sequence_by_run)
+        ):
+            scope = None
+        group = scope.group if scope else None
+        run_id = group.run_id if group else None
+        if run_id is None:
+            run_id = self._open_probe_run(metadata, request_snapshot.session_id)
+            if group:
+                group.run_id, group.owns_run = run_id, True
+                group.initial_model = metadata["model"]
+        fields = {}
+        if scope and scope.runner and scope.runner._abort_signal is abort_signal:
+            fields["runner_call"] = True
+            provider_key = (metadata["provider_id"], metadata["model"])
+            previous = scope.previous_provider
+            if previous and previous != provider_key:
+                self._record(
+                    run_id,
+                    "provider.fallback",
+                    {
+                        "source": payload["source"],
+                        "scope": scope.label,
+                        "from_provider": previous[0],
+                        "from_model": previous[1],
+                        "to_provider": provider_key[0],
+                        "to_model": provider_key[1],
+                    },
+                )
+            scope.previous_provider = provider_key
+        fields["call_id"] = self._sequence_by_run[run_id] + 1
+        if scope:
+            fields["scope"] = scope.label
+            group.pending += 1
+        self._record(run_id, "provider.request", {**payload, **fields})
+        return ProbeCall(run_id, fields, group)
+
+    def _open_probe_run(self, metadata: dict, session_id: str) -> str:
         run_id = f"probe-{uuid.uuid4()}"
         self._sequence_by_run[run_id] = 0
         self.store.submit(
@@ -517,7 +585,7 @@ class LLMTracePlugin(Star):
                 "kind": "start",
                 "run_id": run_id,
                 "span_id": "",
-                "session_id": self.serializer.identity(request_snapshot.session_id),
+                "session_id": self.serializer.identity(session_id),
                 "sender_id": "",
                 "sender_name": "",
                 "platform": "provider_probe",
@@ -526,52 +594,72 @@ class LLMTracePlugin(Star):
                 "timestamp": time.time(),
             }
         )
-        self._record(run_id, "provider.request", payload)
         return run_id
 
-    def _finish_provider_probe(self, run_id: str, response: LLMResponse | None) -> None:
-        if run_id not in self._sequence_by_run:
-            return
-        payload = self._response_snapshot(response)
-        payload.update(source="experimental_provider_probe")
-        self._record(run_id, "provider.response", payload)
-        self._finish_run(run_id, status="completed")
+    def _finish_probe_group(self, group: ProbeGroup, response=None) -> None:
+        if response is not None and group.status == "completed":
+            group.final_model = self._response_model(response) or group.final_model
+        if (
+            group.owns_run
+            and group.run_id in self._sequence_by_run
+            and not group.active
+            and not group.pending
+        ):
+            if group.final_model and group.final_model != group.initial_model:
+                self._actual_model_by_run[group.run_id] = group.final_model
+            self._record(group.run_id, "probe.done", {"status": group.status})
+            self._finish_run(group.run_id, status=group.status)
 
-    def _fail_provider_probe(self, run_id: str, error: BaseException) -> None:
-        if run_id not in self._sequence_by_run:
+    def _record_probe_outcome(
+        self, call: ProbeCall, event_type: str, payload: dict, status: str
+    ):
+        if call.run_id not in self._sequence_by_run:
             return
-        self._record(
-            run_id,
+        payload.update(call.fields, source="experimental_provider_probe")
+        self._record(call.run_id, event_type, payload)
+        if call.group:
+            call.group.pending -= 1
+            self._finish_probe_group(call.group)
+        else:
+            self._finish_run(call.run_id, status=status)
+
+    def _finish_provider_probe(
+        self, call: ProbeCall, response: LLMResponse | None
+    ) -> None:
+        payload = self._response_snapshot(response)
+        status = "completed" if response and response.role != "err" else "error"
+        self._record_probe_outcome(call, "provider.response", payload, status)
+
+    def _fail_provider_probe(self, call: ProbeCall, error: BaseException) -> None:
+        self._record_probe_outcome(
+            call,
             "provider.error",
             {
-                "source": "experimental_provider_probe",
                 "error_type": type(error).__name__,
                 "message": "provider raised an exception",
             },
+            "error",
         )
-        self._finish_run(run_id, status="error")
 
-    def _cancel_provider_probe(self, run_id: str, error: BaseException | None) -> None:
-        if run_id not in self._sequence_by_run:
-            return
-        self._record(
-            run_id,
+    def _cancel_provider_probe(self, call: ProbeCall, error: BaseException | None) -> None:
+        self._record_probe_outcome(
+            call,
             "provider.cancelled",
             {
-                "source": "experimental_provider_probe",
                 "reason": (
                     self.serializer.content(str(error))
                     if error is not None
                     else "stream closed before completion"
                 ),
             },
+            "error",
         )
-        self._finish_run(run_id, status="error")
 
     def _sync_provider_probe(self) -> int:
         return self._provider_probe.sync(enabled=self._observe_provider_calls())
 
     async def _update_provider_probe(self) -> None:
+        self._chains.sync(self._provider_probe_active())
         wrapped = self._sync_provider_probe()
         if self._observe_provider_calls():
             if self._provider_probe_task is None or self._provider_probe_task.done():
@@ -988,4 +1076,8 @@ class LLMTracePlugin(Star):
         self._terminating = True
         self._subscribers.clear()
         await self._stop_provider_probe_watch()
+        self._chains.sync(False)
+        for run_id in list(self._sequence_by_run):
+            if run_id.startswith("probe-"):
+                self._finish_run(run_id, status="error")
         await self.store.stop()

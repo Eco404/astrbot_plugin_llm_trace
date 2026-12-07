@@ -331,6 +331,9 @@ class TraceStore:
 
     @staticmethod
     def _event_summary(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+        call = {
+            key: payload[key] for key in ("call_id", "scope", "runner_call") if key in payload
+        }
         if event_type in {"tool.start", "tool.end"}:
             return {
                 "name": payload.get("name", "tool"),
@@ -338,11 +341,13 @@ class TraceStore:
             }
         if event_type in {"llm.request", "provider.request"}:
             return {
+                **call,
                 "provider": {"model": payload.get("provider", {}).get("model", "")},
                 "request": {"stats": payload.get("request", {}).get("stats", {})},
             }
         if event_type in {"llm.response", "provider.response"}:
             return {
+                **call,
                 "role": payload.get("role", "response"),
                 "stats": payload.get("stats", {}),
             }
@@ -354,7 +359,7 @@ class TraceStore:
             }
         if isinstance(payload.get("messages"), list):
             return {"message_count": len(payload["messages"])}
-        return {}
+        return call
 
     def _get_run_summary_sync(self, run_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
