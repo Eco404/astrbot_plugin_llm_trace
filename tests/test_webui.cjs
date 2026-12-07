@@ -25,6 +25,25 @@ vm.runInContext(source, context);
 context.assert = assert;
 vm.runInContext(`(async () => {
   const toolCall = {call_id: 4, scope: 'Runner / 工具 search'};
+  const request = (source, input, fields = {}) => ({event_type: 'provider.request',
+    payload: {source, ...fields, request: {stats: {input_chars: input},
+      media: {image_bytes: 8, audio_bytes: 1, video_bytes: 2, total_bytes: 11, unknown_refs: 0}}}});
+  const mainHook = {event_type: 'llm.request', payload: {request: {stats: {input_chars: 100}}}};
+  selectedRun = {events: [mainHook, request('main_provider_call', 80), request('main_provider_call', 9),
+    request('experimental_provider_probe', 555, toolCall)]};
+  renderCharacterStats();
+  const cell = label => elements.charStats.children.find(c => c.children[0].textContent === label);
+  assert.equal(cell('最终请求字符').children[1].textContent, '9');
+  assert.equal(cell('媒体').children[1].textContent, '11');
+  assert.ok(cell('媒体').title.includes('图片: 8 字节'));
+  selectedRun.events = [mainHook];
+  renderCharacterStats();
+  assert.equal(cell('最终请求字符').children[1].textContent, '-');
+  selectedRun.events = [request('experimental_provider_probe', 90, {runner_call: true, scope: 'Runner'}),
+    request('experimental_provider_probe', 44, toolCall)];
+  renderCharacterStats();
+  assert.equal(cell('最终请求字符').children[1].textContent, '90');
+  selectedRun = null;
   for (const type of ['provider.request', 'provider.response', 'provider.error', 'provider.cancelled']) {
     assert.ok(eventSummary({event_type: type, payload: toolCall}).startsWith('#4 · Runner / 工具 search'));
   }

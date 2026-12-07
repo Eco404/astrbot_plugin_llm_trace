@@ -12,6 +12,7 @@ RUNTIME_FILES = (
     "main.py",
     "provider_probe.py",
     "probe_chain.py",
+    "request_stats.py",
     "serializer.py",
     "storage.py",
     "metadata.yaml",

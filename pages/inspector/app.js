@@ -419,28 +419,36 @@ async function loadExportPayloads() {
 
 function renderCharacterStats() {
   elements.charStats.replaceChildren();
-  const requestEvent = selectedRun?.events?.find(
-    (event) => event.event_type === "llm.request" || event.event_type === "provider.request",
-  );
   const events = selectedRun?.events || [];
-  const responseEvent = requestEvent?.event_type === "llm.request"
+  const mainTrace = events.some((event) => event.event_type === "llm.request");
+  const requests = events.filter((event) => event.event_type === "provider.request");
+  const requestEvent = mainTrace
+    ? requests.findLast((event) => event.payload?.source === "main_provider_call")
+    : requests.findLast((event) => event.payload?.runner_call && event.payload.scope === "Runner")
+      || requests.findLast((event) => event.payload?.runner_call) || requests.at(-1);
+  const responseEvent = mainTrace
     ? events.findLast((event) => event.event_type === "llm.response")
-    : events.findLast((event) => event.event_type === "provider.response" && event.payload?.runner_call)
-      || events.findLast((event) => event.event_type === "provider.response");
+    : events.findLast((event) => event.event_type === "provider.response"
+      && event.payload?.call_id === requestEvent?.payload?.call_id);
   const requestStats = requestEvent?.payload?.request?.stats || {};
-  const media = requestStats.media || {};
+  const media = requestEvent?.payload?.request?.media;
+  const mediaDetail = media && [
+    `图片: ${media.image_bytes.toLocaleString()} 字节`,
+    `音频: ${media.audio_bytes.toLocaleString()} 字节`,
+    `视频: ${media.video_bytes.toLocaleString()} 字节`,
+    media.unknown_refs > 0 && `另有 ${media.unknown_refs} 项大小未知`,
+    media.unknown_refs == null && "旧记录仅包含当时已统计的媒体",
+  ].filter(Boolean).join("\n");
   const responseStats = responseEvent?.payload?.stats || {};
-  const toolResultChars = (selectedRun?.events || [])
-    .filter((event) => event.event_type === "tool.end")
-    .reduce((total, event) => total + (event.payload?.stats?.result_chars || 0), 0);
   const stats = [
-    [requestEvent?.event_type === "llm.request" ? "组装时输入字符" : "输入总字符", requestStats.input_chars],
-    ["本轮提示", requestStats.prompt_chars],
+    ["最终请求字符", requestStats.input_chars],
+    ["本轮提示", requestStats.prompt_chars == null ? null : requestStats.prompt_chars + (requestStats.extra_user_chars || 0)],
     ["系统提示", requestStats.system_prompt_chars],
     ["历史上下文", requestStats.context_chars],
-    ["媒体", media.total_bytes || 0, `图片: ${(media.image_bytes || 0).toLocaleString()} 字节\n音频: ${(media.audio_bytes || 0).toLocaleString()} 字节\n视频: ${(media.video_bytes || 0).toLocaleString()} 字节`],
+    ["媒体", media?.total_bytes ?? requestStats.media_bytes, mediaDetail],
     ["最终输出", responseStats.output_chars],
-    ["推理 / 工具结果", (responseStats.reasoning_chars || 0) + toolResultChars],
+    ["推理 / 工具结果", requestEvent || responseEvent
+      ? (responseStats.reasoning_chars || 0) + (requestStats.tool_result_chars || 0) : null],
   ];
 
   for (const [label, value, detail] of stats) {
@@ -450,6 +458,11 @@ function renderCharacterStats() {
     name.textContent = label;
     const number = document.createElement("strong");
     number.textContent = Number.isFinite(value) ? value.toLocaleString() : "-";
+    if (label === "媒体" && media?.unknown_refs > 0) {
+      number.textContent = value > 0 ? `≥ ${number.textContent}` : "未知";
+    } else if (label === "媒体" && media && media.unknown_refs == null && value === 0) {
+      number.textContent = "未完整统计";
+    }
     number.title = number.textContent;
     if (detail) {
       number.title = detail;

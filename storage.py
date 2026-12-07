@@ -340,10 +340,15 @@ class TraceStore:
                 "stats": payload.get("stats", {}),
             }
         if event_type in {"llm.request", "provider.request"}:
+            request = payload.get("request", {})
             return {
                 **call,
+                "source": payload.get("source"),
                 "provider": {"model": payload.get("provider", {}).get("model", "")},
-                "request": {"stats": payload.get("request", {}).get("stats", {})},
+                "request": {
+                    "stats": request.get("stats", {}),
+                    **({"media": request["media"]} if "media" in request else {}),
+                },
             }
         if event_type in {"llm.response", "provider.response"}:
             return {

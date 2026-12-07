@@ -51,7 +51,7 @@ data/plugin_data/astrbot_plugin_llm_trace/traces.db
 
 ### 主链请求与 Provider 探针
 
-开启采集后，在主 Trace 中展开 `llm.request` 可查看组装时的输入。每次关联到该 Trace 的 Provider 调用会追加一个 `provider.request` 子条目，其中的 `request.contexts` 是进入 `text_chat` 或 `text_chat_stream` 时的上下文，沿用正文采集和长度设置。工具续轮和模型回退分别保留各次调用的快照。主 Trace 顶部的输入字符统计取自 `llm.request`。
+开启采集后，在主 Trace 中展开 `llm.request` 可查看组装时的输入。每次关联到该 Trace 的 Provider 调用会追加一个 `provider.request` 子条目，其中的 `request.contexts` 是进入 `text_chat` 或 `text_chat_stream` 时的上下文，沿用正文采集和长度设置。主 Trace 的输入统计取自主链最后一次 Provider 请求，包含该次工具续轮或模型回退后的上下文。媒体按字节单列，悬停可查看分类明细。缺少 Provider 快照的记录用横线表示输入统计。
 
 `experimental_provider_probe` 默认关闭。开启后，一次原生 Agent 运行中的 Provider 请求、响应、异常和回退会聚合在同一条时间线，整组状态在运行结束后结算。已有主 Trace 时，工具内部的模型调用也归入主 Trace。消息处理函数中的多次调用按该次函数执行聚合，请求与响应使用相同的调用编号，并标注来源。没有可关联执行入口的调用各自生成一条探针记录。
 

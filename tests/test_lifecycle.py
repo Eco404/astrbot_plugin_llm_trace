@@ -74,6 +74,60 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
             snapshot = plugin._request_snapshot(req)
         self.assertEqual(snapshot["stats"]["media_bytes"], 10)
         self.assertEqual(snapshot["media"]["image_bytes"], 10)
+
+    def test_final_multimodal_request_counts_before_redaction(self) -> None:
+        from astrbot.api.provider import ProviderRequest
+        from astrbot.core.agent.message import AudioURLPart, Message
+        from astrbot_plugin_llm_trace.storage import TraceStore
+
+        plugin = LLMTracePlugin.__new__(LLMTracePlugin)
+        plugin.serializer = TraceSerializer(capture_content=False)
+        image = {
+            "type": "image_url",
+            "image_url": {"url": "data:image/png;base64,QUJDRA=="},
+        }
+        req = ProviderRequest(
+            contexts=[
+                Message(role="system", content="sys"),
+                {"role": "user", "content": "old"},
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "问"}, image, image],
+                },
+                {"role": "tool", "content": "摘要"},
+                {
+                    "role": "tool",
+                    "content": [
+                        {"type": "video_url", "video_url": {"url": "base64://QUI="}}
+                    ],
+                },
+            ],
+            extra_user_content_parts=[
+                AudioURLPart(audio_url={"url": "data:audio/wav;base64,QQ=="})
+            ],
+        )
+        snapshot = plugin._request_snapshot(req)
+        self.assertEqual(snapshot["stats"]["input_chars"], 9)
+        self.assertEqual(snapshot["stats"]["context_chars"], 3)
+        self.assertEqual(snapshot["stats"]["tool_result_chars"], 2)
+        self.assertEqual(snapshot["stats"]["media_bytes"], 11)
+        self.assertEqual(
+            snapshot["media"],
+            dict(
+                image_bytes=8,
+                audio_bytes=1,
+                video_bytes=2,
+                total_bytes=11,
+                unknown_refs=0,
+            ),
+        )
+        summary = TraceStore._event_summary(
+            "provider.request", {"request": snapshot, "source": "main_provider_call"}
+        )
+        self.assertEqual(summary["source"], "main_provider_call")
+        self.assertEqual(summary["request"]["media"], snapshot["media"])
+        self.assertNotIn("contexts", summary["request"])
+
     async def test_records_actual_response_model_without_probe(self) -> None:
         plugin, store = _plugin_with_active_run("run-model")
         plugin.config = {"capture_reasoning": True, "capture_raw_response": True}

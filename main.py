@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextvars
 import hashlib
 import json
-import os
-import re
 import time
 import uuid
 from collections.abc import AsyncGenerator
@@ -20,6 +17,7 @@ from astrbot.api.web import error_response, json_response, request, stream_respo
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .serializer import TraceSerializer
+from .request_stats import measure_request
 from .storage import TraceStore
 from .provider_probe import ProviderProbe
 from .probe_chain import ProbeCall, ProbeChains, ProbeGroup
@@ -239,13 +237,7 @@ class LLMTracePlugin(Star):
     def _request_snapshot(self, req: ProviderRequest) -> dict[str, Any]:
         conversation = getattr(req, "conversation", None)
         tools = self._tools(req.func_tool)
-        prompt_chars = self.serializer.character_count(req.prompt)
-        system_prompt_chars = self.serializer.character_count(req.system_prompt)
-        context_chars = self.serializer.message_character_count(req.contexts)
-        extra_user_chars = self.serializer.character_count(req.extra_user_content_parts)
-        tool_schema_chars = tools["schema_chars"]
-        tool_result_chars = self.serializer.character_count(req.tool_calls_result)
-        media = self._media_stats(req)
+        stats, media = measure_request(req, self.serializer, tools["schema_chars"])
         return {
             "prompt": self.serializer.content(req.prompt),
             "system_prompt": self.serializer.content(req.system_prompt),
@@ -273,60 +265,7 @@ class LLMTracePlugin(Star):
             "conversation_id": str(getattr(conversation, "cid", "") or ""),
             "session_id": self.serializer.identity(req.session_id),
             "model": req.model,
-            "stats": {
-                "prompt_chars": prompt_chars,
-                "system_prompt_chars": system_prompt_chars,
-                "context_chars": context_chars,
-                "extra_user_chars": extra_user_chars,
-                "tool_schema_chars": tool_schema_chars,
-                "tool_result_chars": tool_result_chars,
-                "media_bytes": media["total_bytes"],
-                "input_chars": (
-                    prompt_chars
-                    + system_prompt_chars
-                    + context_chars
-                    + extra_user_chars
-                    + tool_schema_chars
-                    + tool_result_chars
-                ),
-            },
-        }
-
-    @staticmethod
-    def _media_ref_bytes(reference: Any) -> int:
-        value = str(reference or "")
-        if value.startswith("data:") and "," in value:
-            encoded = value.split(",", 1)[1]
-            try:
-                return len(base64.b64decode(encoded, validate=False))
-            except (ValueError, base64.binascii.Error):
-                return 0
-        if value.startswith("base64://"):
-            try:
-                return len(base64.b64decode(value[9:], validate=False))
-            except (ValueError, base64.binascii.Error):
-                return 0
-        try:
-            return os.path.getsize(value) if os.path.isfile(value) else 0
-        except OSError:
-            return 0
-
-    def _media_stats(self, req: ProviderRequest) -> dict[str, Any]:
-        image_bytes = sum(self._media_ref_bytes(ref) for ref in (req.image_urls or []))
-        audio_bytes = sum(self._media_ref_bytes(ref) for ref in (req.audio_urls or []))
-        video_bytes = 0
-        parts = self.serializer.convert(req.extra_user_content_parts)
-        for value in json.dumps(parts, ensure_ascii=False).split("\n"):
-            if "Video Attachment" not in value:
-                continue
-            match = re.search(r"(?:path|ref) ([^\]\\\"]+)", value)
-            if match:
-                video_bytes += self._media_ref_bytes(match.group(1).strip())
-        return {
-            "image_bytes": image_bytes,
-            "audio_bytes": audio_bytes,
-            "video_bytes": video_bytes,
-            "total_bytes": image_bytes + audio_bytes + video_bytes,
+            "stats": stats,
         }
 
     def _response_snapshot(self, resp: LLMResponse | None) -> dict[str, Any]:
