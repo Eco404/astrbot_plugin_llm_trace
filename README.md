@@ -49,10 +49,10 @@ data/plugin_data/astrbot_plugin_llm_trace/traces.db
 
 `on_llm_request` 只代表 Agent 启动前的公开请求。Agent 内部的每次 Provider 调用、重试，以及 SDK 最终 HTTP JSON 不会作为公开事件钩子提供。
 
-### 实验性 Provider 深度探针
+### 主链请求与 Provider 探针
 
-`experimental_provider_probe` 默认关闭。开启后，插件会运行时包装已加载的 Chat Provider，记录 `text_chat` 和 `text_chat_stream` 调用，即使当前对话的插件集未启用 LLM Trace。探针记录会以 `provider_probe` 平台和 `provider.*` 时间线事件单独展示；当探针能将调用关联到主 Trace 时，Provider 发生切换还会在主 Trace 中增加 `provider.fallback` 事件。`abort_signal` 等运行时控制对象只记录类型和状态摘要，不会递归保存事件循环内部状态。
+开启采集后，在主 Trace 中展开 `llm.request` 可查看组装时的输入。每次关联到该 Trace 的 Provider 调用会追加一个 `provider.request` 子条目，其中的 `request.contexts` 是进入 `text_chat` 或 `text_chat_stream` 时的上下文，沿用正文采集和长度设置。工具续轮和模型回退分别保留各次调用的快照。主 Trace 顶部的输入字符统计取自 `llm.request`。
 
-当同一次对话原本已启用 LLM Trace 时，主链 Trace 与对应的 Provider 探针 Trace 会并存；这是为了保持实验性探针与公开 Agent 生命周期互不混写。
+`experimental_provider_probe` 默认关闭。开启后，未关联到主 Trace 的调用（如其他插件直接调用 Provider）会以 `provider_probe` 平台单独展示。
 
 这是非侵入宿主源码条件下的调试能力，不保证完整覆盖：Provider 热重载的短暂窗口、其他插件直接使用厂商 SDK/HTTP 请求、已缓存的 Provider 方法，以及 Provider 内部的重试和 Key 切换都可能无法细分或遗漏。开启前请确认全局采集和内容策略符合预期。

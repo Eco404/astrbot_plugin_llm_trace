@@ -431,7 +431,7 @@ function renderCharacterStats() {
     .filter((event) => event.event_type === "tool.end")
     .reduce((total, event) => total + (event.payload?.stats?.result_chars || 0), 0);
   const stats = [
-    ["输入总字符", requestStats.input_chars],
+    [requestEvent?.event_type === "llm.request" ? "组装时输入字符" : "输入总字符", requestStats.input_chars],
     ["本轮提示", requestStats.prompt_chars],
     ["系统提示", requestStats.system_prompt_chars],
     ["历史上下文", requestStats.context_chars],
@@ -611,7 +611,7 @@ function renderStatus(status) {
   elements.probeLabel.textContent = status.provider_probe_active ? "探针中" : "探针";
   elements.queueSize.textContent = String(status.queue_size);
   elements.droppedRecords.textContent = `${status.dropped_records} / ${status.write_errors}`;
-  elements.privacyMode.textContent = `${status.hash_identity ? "身份哈希" : "原始身份"} · ${status.capture_content ? "记录正文" : "仅元数据"} · ${status.provider_probe_active ? "实验探针" : "主链 Hook"}`;
+  elements.privacyMode.textContent = `${status.hash_identity ? "身份哈希" : "原始身份"} · ${status.capture_content ? "记录正文" : "仅元数据"} · ${status.provider_probe_active ? "含主链外调用" : "仅主链调用"}`;
 }
 
 async function loadStatus() {

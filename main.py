@@ -386,7 +386,10 @@ class LLMTracePlugin(Star):
         return ""
 
     def _provider_probe_active(self) -> bool:
-        return self.enabled and self.provider_probe_enabled and not self._terminating
+        return self._observe_provider_calls() and self.provider_probe_enabled
+
+    def _observe_provider_calls(self) -> bool:
+        return self.enabled and not self._terminating
 
     def _provider_probe_values(
         self, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -430,48 +433,26 @@ class LLMTracePlugin(Star):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> str | None:
-        if not self._provider_probe_active():
+        if not self._observe_provider_calls():
             return None
 
         values = self._provider_probe_values(args, kwargs)
-        model = values.get("model")
-        metadata = self._provider_probe_metadata(provider, model)
         parent_run_id = PARENT_RUN_ID.get()
+        state = self._fallback_state_by_run.get(parent_run_id)
         abort_signal = values.get("abort_signal")
-        if (
-            parent_run_id
-            and parent_run_id in self._sequence_by_run
-            and isinstance(abort_signal, asyncio.Event)
-        ):
-            fallback_state = self._fallback_state_by_run.setdefault(
-                parent_run_id,
-                {"abort_signal_id": id(abort_signal), "last_provider": None, "attempt": 0},
-            )
-            if fallback_state["abort_signal_id"] is None:
-                fallback_state["abort_signal_id"] = id(abort_signal)
-            if fallback_state["abort_signal_id"] == id(abort_signal):
-                previous = fallback_state["last_provider"]
-                fallback_state["attempt"] += 1
-                if previous and (
-                    previous["provider_id"] != metadata["provider_id"]
-                    or previous["model"] != metadata["model"]
-                ):
-                    self._record(
-                        parent_run_id,
-                        "provider.fallback",
-                        {
-                            "source": "experimental_provider_probe",
-                            "from_provider": previous["provider_id"],
-                            "from_model": previous["model"],
-                            "to_provider": metadata["provider_id"],
-                            "to_model": metadata["model"],
-                            "attempt": fallback_state["attempt"],
-                        },
-                    )
-                fallback_state["last_provider"] = {
-                    "provider_id": metadata["provider_id"],
-                    "model": metadata["model"],
-                }
+        # The native runner forwards the request's parts list by identity, even
+        # when empty. An internal tool call can inherit the same ContextVar.
+        linked = False
+        if state is not None and isinstance(abort_signal, asyncio.Event):
+            if state["abort_signal"] is None:
+                parts = values.get("extra_user_content_parts")
+                if parts is not None and parts is state["request"].extra_user_content_parts:
+                    state["abort_signal"] = abort_signal
+            linked = state["abort_signal"] is abort_signal
+        if not linked and not self.provider_probe_enabled:
+            return None
+
+        metadata = self._provider_probe_metadata(provider, values.get("model"))
         request_snapshot = ProviderRequest(
             prompt=values.get("prompt"),
             session_id=values.get("session_id") or "",
@@ -486,7 +467,9 @@ class LLMTracePlugin(Star):
         )
         extra_kwargs = {}
         for key, value in values.items():
-            if key in PROVIDER_CALL_PARAMETERS:
+            if key in PROVIDER_CALL_PARAMETERS and key not in (
+                "tool_choice", "request_max_retries"
+            ):
                 continue
             if isinstance(value, asyncio.Event):
                 extra_kwargs[key] = {
@@ -495,6 +478,38 @@ class LLMTracePlugin(Star):
                 }
             else:
                 extra_kwargs[key] = value
+        payload = {
+            "source": "main_provider_call" if linked else "experimental_provider_probe",
+            "call_kind": call_kind,
+            "provider": metadata,
+            "request": self._request_snapshot(request_snapshot),
+            "extra_kwargs": self.serializer.content(extra_kwargs),
+        }
+        if linked:
+            state["attempt"] += 1
+            payload["attempt"] = state["attempt"]
+            previous = state["last_provider"]
+            if previous and (previous["provider_id"], previous["model"]) != (
+                metadata["provider_id"], metadata["model"]
+            ):
+                state["observed_switch"] = True
+                self._record(
+                    parent_run_id,
+                    "provider.fallback",
+                    {
+                        "source": payload["source"],
+                        "attempt": state["attempt"],
+                        "from_provider": previous["provider_id"],
+                        "from_model": previous["model"],
+                        "to_provider": metadata["provider_id"],
+                        "to_model": metadata["model"],
+                    },
+                )
+            state["last_provider"] = metadata
+            self._record(parent_run_id, "provider.request", payload)
+            # Only independent calls own a run for the response callbacks to finish.
+            return None
+
         run_id = f"probe-{uuid.uuid4()}"
         self._sequence_by_run[run_id] = 0
         self.store.submit(
@@ -511,17 +526,7 @@ class LLMTracePlugin(Star):
                 "timestamp": time.time(),
             }
         )
-        self._record(
-            run_id,
-            "provider.request",
-            {
-                "source": "experimental_provider_probe",
-                "call_kind": call_kind,
-                "provider": metadata,
-                "request": self._request_snapshot(request_snapshot),
-                "extra_kwargs": self.serializer.content(extra_kwargs),
-            },
-        )
+        self._record(run_id, "provider.request", payload)
         return run_id
 
     def _finish_provider_probe(self, run_id: str, response: LLMResponse | None) -> None:
@@ -564,28 +569,28 @@ class LLMTracePlugin(Star):
         self._finish_run(run_id, status="error")
 
     def _sync_provider_probe(self) -> int:
-        return self._provider_probe.sync(enabled=self._provider_probe_active())
+        return self._provider_probe.sync(enabled=self._observe_provider_calls())
 
     async def _update_provider_probe(self) -> None:
         wrapped = self._sync_provider_probe()
-        if self._provider_probe_active():
+        if self._observe_provider_calls():
             if self._provider_probe_task is None or self._provider_probe_task.done():
                 self._provider_probe_task = asyncio.create_task(
                     self._watch_provider_probe(), name="llm_trace_provider_probe"
                 )
-            logger.info("LLM Trace provider probe enabled for %s providers", wrapped)
+            logger.info("LLM Trace observing calls to %s providers", wrapped)
             return
         await self._stop_provider_probe_watch()
 
     async def _watch_provider_probe(self) -> None:
         try:
-            while self._provider_probe_active():
+            while self._observe_provider_calls():
                 await asyncio.sleep(2)
                 self._sync_provider_probe()
         except asyncio.CancelledError:
             raise
         finally:
-            if not self._provider_probe_active():
+            if not self._observe_provider_calls():
                 self._provider_probe.restore()
 
     async def _stop_provider_probe_watch(self) -> None:
@@ -623,7 +628,8 @@ class LLMTracePlugin(Star):
             return
         metadata = self._provider_metadata(event, req)
         self._fallback_state_by_run[run_id] = {
-            "abort_signal_id": None,
+            "request": req,
+            "abort_signal": None,
             "last_provider": None,
             "attempt": 0,
         }
@@ -659,6 +665,7 @@ class LLMTracePlugin(Star):
             return
         run_id = self._run_id(event)
         if run_id:
+            PARENT_RUN_ID.set(run_id)
             self._record(
                 run_id,
                 "agent.begin",
@@ -729,15 +736,21 @@ class LLMTracePlugin(Star):
                 initial_model = self._initial_model_by_run.get(run_id, "")
                 if initial_model and response_model != initial_model:
                     self._actual_model_by_run[run_id] = response_model
-                    self._record(
-                        run_id,
-                        "provider.fallback",
-                        {
-                            "source": "response_metadata",
-                            "from_model": initial_model,
-                            "to_model": response_model,
-                        },
+                    state = self._fallback_state_by_run.get(run_id, {})
+                    already_recorded = (
+                        state.get("observed_switch")
+                        and state["last_provider"]["model"] == response_model
                     )
+                    if not already_recorded:
+                        self._record(
+                            run_id,
+                            "provider.fallback",
+                            {
+                                "source": "response_metadata",
+                                "from_model": initial_model,
+                                "to_model": response_model,
+                            },
+                        )
             self._record(run_id, "llm.response", snapshot)
 
     @filter.on_agent_done()

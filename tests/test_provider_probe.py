@@ -5,8 +5,9 @@ import json
 import logging
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
-from astrbot.api.provider import LLMResponse
+from astrbot.api.provider import LLMResponse, ProviderRequest
 
 from astrbot_plugin_llm_trace.main import LLMTracePlugin, PARENT_RUN_ID
 from astrbot_plugin_llm_trace.provider_probe import ProviderProbe
@@ -80,32 +81,67 @@ def _probe_plugin(
 
 
 class ProviderProbeTest(unittest.IsolatedAsyncioTestCase):
-    async def test_marks_fallback_in_parent_trace(self) -> None:
+    async def test_main_requests_grouped_without_standalone_probe(self) -> None:
         primary = _FakeProvider()
         primary.error = RuntimeError("primary unavailable")
         fallback = _FakeProvider()
         fallback.provider_config["id"] = "fallback-provider"
-        plugin, store = _probe_plugin([primary, fallback], probe_enabled=True)
-        plugin._sequence_by_run["main-run"] = 0
-        plugin._fallback_state_by_run["main-run"] = {
-            "abort_signal_id": None,
-            "last_provider": None,
-            "attempt": 0,
-        }
+        fallback.get_model = lambda: "backup"
+        fallback.stream_completes = True
+        plugin, store = _probe_plugin([primary, fallback], probe_enabled=False)
+        plugin._initial_model_by_run = {}
+        plugin._actual_model_by_run = {}
+        plugin._ensure_ready = AsyncMock()
+        plugin.context.get_using_provider = lambda **kwargs: primary
+        extras = {}
+        event = Mock(unified_msg_origin="room", trace=SimpleNamespace(span_id="main-run"))
+        event.get_extra.side_effect = extras.get
+        event.set_extra.side_effect = extras.__setitem__
+        event.get_sender_id.return_value = event.get_sender_name.return_value = "sender"
+        original = [{"role": "tool", "content": "original search results"}]
+        compact = [{"role": "tool", "content": "summary: 7 results"}]
+        req = ProviderRequest(contexts=original)
         plugin._sync_provider_probe()
-        abort_signal = asyncio.Event()
-        token = PARENT_RUN_ID.set("main-run")
+        args = {
+            "abort_signal": asyncio.Event(),
+            "extra_user_content_parts": req.extra_user_content_parts,
+        }
+        token = PARENT_RUN_ID.set(None)
         try:
+            await plugin.capture_llm_request(event, req)
+            await plugin.capture_agent_begin(event, SimpleNamespace(messages=original))
+            await fallback.text_chat(abort_signal=asyncio.Event(), extra_user_content_parts=[])
             with self.assertRaisesRegex(RuntimeError, "primary unavailable"):
-                await asyncio.create_task(
-                    primary.text_chat(prompt="primary", abort_signal=abort_signal)
-                )
-            await asyncio.create_task(
-                fallback.text_chat(prompt="fallback", abort_signal=abort_signal)
-            )
+                await asyncio.create_task(primary.text_chat(contexts=compact, **args))
+            await fallback.text_chat(contexts=compact, **args)
+            plugin.provider_probe_enabled = True
+            followup = [*compact, {"role": "tool", "content": "next result"}]
+            async for _ in fallback.text_chat_stream(contexts=followup, **args):
+                pass
+            self.assertFalse(any(op["kind"] == "finish" for op in store.operations))
+            self.assertEqual({op["run_id"] for op in store.operations}, {"main-run"})
+            await fallback.text_chat(prompt="independent tool call", abort_signal=asyncio.Event())
+            independent = [op for op in store.operations if op["run_id"] != "main-run"]
+            self.assertEqual([op["kind"] for op in independent], ["start", "event", "event", "finish"])
+            self.assertTrue(independent[0]["run_id"].startswith("probe-"))
+            self.assertEqual(independent[1]["payload"]["request"]["prompt"], "independent tool call")
+            response = LLMResponse(role="assistant", raw_completion={"model": "backup"})
+            await plugin.capture_llm_response(event, response)
+            await plugin.capture_agent_done(event, SimpleNamespace(messages=[]), response)
+            self.assertIsNone(PARENT_RUN_ID.get())
         finally:
             PARENT_RUN_ID.reset(token)
 
+        requests = [
+            op["payload"] for op in store.operations
+            if op["run_id"] == "main-run" and op.get("event_type") == "provider.request"
+        ]
+        self.assertEqual(
+            [p["request"]["contexts"] for p in requests], [compact, compact, followup]
+        )
+        self.assertEqual([p["attempt"] for p in requests], [1, 2, 3])
+        self.assertEqual(store.operations[1]["payload"]["request"]["contexts"], original)
+        self.assertEqual(store.operations[-1]["actual_model"], "backup")
         fallback_events = [
             operation
             for operation in store.operations
@@ -121,9 +157,10 @@ class ProviderProbeTest(unittest.IsolatedAsyncioTestCase):
             fallback_events[0]["payload"]["to_provider"], "fallback-provider"
         )
 
-    async def test_default_disabled_does_not_wrap_or_record(self) -> None:
+    async def test_capture_disabled_does_not_wrap_or_record(self) -> None:
         provider = _FakeProvider()
         plugin, store = _probe_plugin([provider], probe_enabled=False)
+        plugin.enabled = False
         original = provider.text_chat
 
         self.assertEqual(plugin._sync_provider_probe(), 0)
@@ -207,7 +244,7 @@ class ProviderProbeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(store.operations[-2]["event_type"], "provider.cancelled")
         self.assertEqual(store.operations[-1]["status"], "error")
-        plugin.provider_probe_enabled = False
+        plugin.enabled = False
         self.assertEqual(plugin._sync_provider_probe(), 0)
         self.assertIsNot(provider.text_chat_stream, wrapped)
 
